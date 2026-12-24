@@ -42,6 +42,10 @@ jobs:
         with:
           repository: samuelling/${{ inputs.repo }}
 
+      - name: Fetch what the repo keeps out of git
+        # Witness: its subtitle engine. Its own script downloads the pinned files and checks them.
+        run: if [ -f ios/tools/fetch_transformers.sh ]; then sh ios/tools/fetch_transformers.sh; fi
+
       - name: Check secrets
         env:
           KID: ${{ secrets.ASC_KEY_ID }}
