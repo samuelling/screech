@@ -22,12 +22,18 @@ on:
         description: "Scheme to archive"
         required: true
         default: bubblebubble
+      mac:
+        description: "Which of GitHub's Macs: macos-26, or macos-15 (Xcode 26.3) when those are all taken"
+        required: true
+        default: macos-26
+        type: choice
+        options: [macos-26, macos-15]
 
 concurrency: testflight-other
 
 jobs:
   upload:
-    runs-on: macos-26
+    runs-on: ${{ inputs.mac || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - name: Check inputs
