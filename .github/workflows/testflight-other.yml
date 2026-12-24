@@ -69,11 +69,11 @@ jobs:
           # App Store Connect only accepts builds from a current SDK, so use the newest released Xcode on the runner:
           # no betas or release candidates, and by its version, not its file name (27.0 is plain Xcode_27.app).
           ls -d /Applications/Xcode*.app
-          X=$(for a in /Applications/Xcode_*.app; do
-                r=$(readlink -f "$a"); case "$r" in *[Bb]eta*|*Release_Candidate*) continue;; esac
-                echo "$(defaults read "$r/Contents/Info" CFBundleShortVersionString) $r"
-              done | sort -Vu | tail -1 | cut -d' ' -f2-)
-          sudo xcode-select -s "$X"
+          for a in /Applications/Xcode_*.app; do
+            r=$(readlink -f "$a")
+            echo "$r" | grep -qiE "beta|release_candidate" || echo "$(defaults read "$r/Contents/Info" CFBundleShortVersionString) $r"
+          done | sort -Vu > "$RUNNER_TEMP/xcodes.txt"
+          sudo xcode-select -s "$(tail -1 "$RUNNER_TEMP/xcodes.txt" | cut -d' ' -f2-)"
           xcodebuild -version
 
       - name: Write API key
