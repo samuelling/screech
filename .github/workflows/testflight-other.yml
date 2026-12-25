@@ -28,6 +28,10 @@ on:
         default: xcode-27
         type: choice
         options: [xcode-27, macos-26, macos-15]
+      upload:
+        description: "Untick for a try: build and sign it, but send nothing to Apple"
+        type: boolean
+        default: true
 
 concurrency: testflight-other
 
@@ -85,10 +89,12 @@ jobs:
           printf '%s\n' "$P8" > "$RUNNER_TEMP/asc/AuthKey_$KID.p8"
           echo "ASC_KEY_PATH=$RUNNER_TEMP/asc/AuthKey_$KID.p8" >> "$GITHUB_ENV"
 
+      # The archive is not signed with a certificate of ours. The upload signs it, with the distribution certificate that Apple keeps
+      # for the team. Signed here, every run would make one more development certificate, because each of GitHub's Macs starts empty,
+      # and an Apple account has room for only about a dozen: on Dec 25, 2026 it was full, and uploads stopped.
+      # An app that asks for entitlements gets an ad hoc signature, which needs no certificate and carries them to the upload.
       - name: Archive
         env:
-          KID: ${{ secrets.ASC_KEY_ID }}
-          IID: ${{ secrets.ASC_ISSUER_ID }}
           PROJECT: ${{ inputs.project }}
           SCHEME: ${{ inputs.scheme }}
         run: |
@@ -97,37 +103,77 @@ jobs:
           # UTC date and time, which always goes up for every one of them.
           BUILD=$(date -u +%y%m%d%H%M)
           echo "Build number $BUILD"
+          if xcodebuild -project "$PROJECT" -scheme "$SCHEME" -configuration Release -destination 'generic/platform=iOS' -showBuildSettings 2>/dev/null | grep -E '^ *CODE_SIGN_ENTITLEMENTS = .'; then
+            echo "It asks for entitlements"; echo "ENTITLED=yes" >> "$GITHUB_ENV"
+            SIGN=(CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- AD_HOC_CODE_SIGNING_ALLOWED=YES PROVISIONING_PROFILE_SPECIFIER= PROVISIONING_PROFILE=)
+          else
+            SIGN=(CODE_SIGNING_ALLOWED=NO)
+          fi
           xcodebuild archive \
             -project "$PROJECT" -scheme "$SCHEME" -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/App.xcarchive" \
-            CURRENT_PROJECT_VERSION=$BUILD \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$ASC_KEY_PATH" \
-            -authenticationKeyID "$KID" \
-            -authenticationKeyIssuerID "$IID" 2>&1 | tee archive.log | grep -E "error:|warning: .*sign|ARCHIVE" || true
+            CURRENT_PROJECT_VERSION=$BUILD "${SIGN[@]}" 2>&1 | tee archive.log | grep -E "error:|warning: .*sign|ARCHIVE" || true
           grep -q "ARCHIVE SUCCEEDED" archive.log
 
-      - name: Upload to App Store Connect
-        env:
-          KID: ${{ secrets.ASC_KEY_ID }}
-          IID: ${{ secrets.ASC_ISSUER_ID }}
+      - name: How it is to be signed
         run: |
-          set -o pipefail
-          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          for d in export upload; do cat > "$RUNNER_TEMP/$d.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
             <key>method</key><string>app-store-connect</string>
-            <key>destination</key><string>upload</string>
+            <key>destination</key><string>$d</string>
             <key>teamID</key><string>Y4HDFDP479</string>
             <key>signingStyle</key><string>automatic</string>
             <key>manageAppVersionAndBuildNumber</key><false/>
           </dict></plist>
           PLIST
+          done
+
+      # Only for an app with entitlements, and for a try: sign a copy, and make sure that nothing it asks for got lost on the way.
+      - name: Sign a copy and look at it
+        if: ${{ env.ENTITLED == 'yes' || !inputs.upload }}
+        env:
+          KID: ${{ secrets.ASC_KEY_ID }}
+          IID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -o pipefail
           xcodebuild -exportArchive \
             -archivePath "$RUNNER_TEMP/App.xcarchive" \
-            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportOptionsPlist "$RUNNER_TEMP/export.plist" \
+            -exportPath "$RUNNER_TEMP/copy" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$KID" \
+            -authenticationKeyIssuerID "$IID" 2>&1 | tee export.log | grep -E "error:|EXPORT" || true
+          grep -q "EXPORT SUCCEEDED" export.log
+          mkdir "$RUNNER_TEMP/look"; unzip -q "$RUNNER_TEMP"/copy/*.ipa -d "$RUNNER_TEMP/look"
+          python3 - "$RUNNER_TEMP/App.xcarchive/Products/Applications" "$RUNNER_TEMP/look/Payload" <<'PY'
+          import pathlib, plistlib, subprocess, sys
+          was, now = map(pathlib.Path, sys.argv[1:]); bad = 0
+          def rights(p):
+              r = subprocess.run(['codesign', '-d', '--entitlements', '-', '--xml', str(p)], capture_output=True)
+              return plistlib.loads(r.stdout) if r.stdout.strip() else {}
+          for p in sorted(q for q in now.rglob('*') if q.suffix in ('.app', '.appex') and q.is_dir()):
+              have, want = rights(p), rights(was / p.relative_to(now))
+              who = subprocess.run(['codesign', '-dvv', str(p)], capture_output=True, text=True).stderr
+              print(p.relative_to(now), '|', next((l for l in who.splitlines() if l.startswith('Authority=')), 'NOT SIGNED'), '|', ', '.join(sorted(have)))
+              lost = sorted(set(want) - set(have))
+              if lost or 'Authority=' not in who: bad += 1; print('::error::', p.name, 'lost', ', '.join(lost) or 'its signature')
+          sys.exit(bad > 0)
+          PY
+
+      - name: Upload to App Store Connect
+        if: ${{ inputs.upload }}
+        env:
+          KID: ${{ secrets.ASC_KEY_ID }}
+          IID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -o pipefail
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/upload.plist" \
             -exportPath "$RUNNER_TEMP/export" \
             -allowProvisioningUpdates \
             -authenticationKeyPath "$ASC_KEY_PATH" \
